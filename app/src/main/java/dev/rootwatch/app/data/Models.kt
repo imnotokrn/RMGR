@@ -27,6 +27,8 @@ data class BatteryItem(
     val percent: Double,
     val fgMs: Long,
     val bgMs: Long,
+    /** real kernel cpu time (user + system), 0 when the dump had none for this uid */
+    val cpuMs: Long,
 ) {
     val key: String get() = uid?.toString() ?: token
 }

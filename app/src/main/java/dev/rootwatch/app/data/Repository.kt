@@ -8,8 +8,10 @@ class RootDeniedException :
 object Repository {
 
     private const val MIN_PERCENT = 0.05
-    private const val FG_WEIGHT = 4.0
-    private const val BG_WEIGHT = 0.25
+    // bg time is deliberately not a weight: persistent services (Gboard, microG, launcher, System UI)
+    // sit bound for 12h+ while using almost no cpu
+    private const val CPU_WEIGHT = 3.0
+    private const val FG_WEIGHT = 1.5
     private const val RAW_WEIGHT = 1000.0
 
     suspend fun ensureRoot() {
@@ -31,6 +33,8 @@ object Repository {
             var raw = 0.0
             var fg = 0L
             var bg = 0L
+            var cpu = 0L
+            val rawMah get() = raw
         }
         val merged = LinkedHashMap<String, Acc>()
         for (u in raw.uidPower) {
@@ -38,6 +42,7 @@ object Repository {
             acc.raw += u.mah
             acc.fg += u.fgMs
             acc.bg += u.bgMs
+            acc.cpu = maxOf(acc.cpu, u.cpuMs)
         }
         val accs = merged.values.toList()
 
@@ -46,7 +51,9 @@ object Repository {
         val rawSum = accs.sumOf { it.raw }
         val target = raw.actualLowMah ?: raw.dischargeMah
         val unattributed = if (target != null) (target - rawSum).coerceAtLeast(0.0) else 0.0
-        val weights = accs.map { it.fg * FG_WEIGHT + it.bg * BG_WEIGHT + it.raw * RAW_WEIGHT }
+        fun weightOf(g: Acc): Double =
+            (g.cpu.toDouble() * CPU_WEIGHT) + (g.fg.toDouble() * FG_WEIGHT) + (g.rawMah * RAW_WEIGHT)
+        val weights = accs.map { weightOf(it) }
         val weightSum = weights.sum()
 
         val all = accs.mapIndexed { i, acc ->
@@ -54,7 +61,7 @@ object Repository {
             val est = acc.raw + share
             val app = acc.first.uid?.let { resolver.forUid(it) } ?: resolver.unnamed("UID ${acc.first.token}")
             val pct = if (cap != null) est / cap * 100.0 else 0.0
-            BatteryItem(app, acc.first.uid, acc.first.token, est, acc.raw, pct, acc.fg, acc.bg)
+            BatteryItem(app, acc.first.uid, acc.first.token, est, acc.raw, pct, acc.fg, acc.bg, acc.cpu)
         }
 
         val shown = if (cap == null) emptyList()

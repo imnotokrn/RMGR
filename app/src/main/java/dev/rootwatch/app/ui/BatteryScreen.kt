@@ -181,8 +181,9 @@ private fun BatteryRow(item: BatteryItem, maxPct: Double) {
             }
             val times = listOfNotNull(
                 item.fgMs.takeIf { it >= 1000 }?.let { "FG: ${fmtDuration(it)}" },
+                item.cpuMs.takeIf { it >= 1000L }?.let { "CPU: ${fmtDuration(it)}" },
                 item.bgMs.takeIf { it >= 1000 }?.let { "BG: ${fmtDuration(it)}" },
-            ).joinToString("   ")
+            ).joinToString(" • ")
             if (times.isNotEmpty()) {
                 Text(
                     times,

@@ -6,13 +6,17 @@ private fun indentOf(line: String): Int = line.length - line.trimStart().length
 
 // ───────────────────────── battery ─────────────────────────
 
-/** fgMs is foreground time, bgMs is background plus foreground-service time, all from the UID line. */
+/**
+ * fgMs is foreground time and bgMs is background plus foreground-service time (both from the UID line,
+ * display only for bg). cpuMs is real kernel CPU time (user + system) from the per-UID detail section.
+ */
 data class UidPower(
     val token: String,
     val uid: Int?,
     val mah: Double,
     val fgMs: Long = 0L,
     val bgMs: Long = 0L,
+    val cpuMs: Long = 0L,
 )
 
 data class RawBattery(
@@ -42,6 +46,11 @@ object BatteryParser {
     private val uidRe = Regex("""^\s*uid\s+(\S+?):\s*($NUM)""", I)
     private val bareUidRe = Regex("""^\s*(u\d+[ais]\d+):\s*($NUM)""", I)
     private val tokenRe = Regex("""u(\d+)([ais])(\d+)""")
+
+    // per-UID detail section: "  u0a222:" / "  1000:" header, then "Total cpu time: u=12m 34s 567ms s=1m 23s 456ms"
+    private val uidHeaderRe = Regex("""^\s*(?:uid\s+)?(u\d+[ais]\d+|\d+):\s*$""", I)
+    private val totalCpuRe = Regex("""Total cpu time:\s*u=(.*?)\s+s=(.*)$""", I)
+    private val procCpuRe = Regex("""\bCPU:\s*(.+?)\s+usr\s*\+\s*(.+?)\s+krn""", I)
 
     // markers on a UID line, e.g. "fg: 1.2 ( 1h 2m 3s )  bg: 0.3 ( 40s )  fgs: 0 ( 5s )"
     private val stateRe = Regex("""\b(fgs|fg|bg|cached)\s*:""", I)
@@ -129,8 +138,15 @@ object BatteryParser {
             source = if (uids.isEmpty()) "none" else "global-fallback"
         }
 
+        // real kernel cpu time per uid, taken from the detail section outside the power block
+        val cpuByKey = parseCpuTimes(lines)
+        uids = uids.map { u -> u.copy(cpuMs = cpuByKey[u.uid?.toString() ?: u.token] ?: 0L) }
+
         val screenPower = chosen?.screenPower ?: blocks.firstNotNullOfOrNull { it.screenPower }
-        val diag = buildDiagnostics(lines, blocks.map { it.headerIdx }, chosen?.headerIdx, source, uids.size, capBlock)
+        val diag = buildDiagnostics(
+            lines, blocks.map { it.headerIdx }, chosen?.headerIdx, source, uids.size, capBlock,
+            cpuByKey.size, uids.count { it.cpuMs > 0 },
+        )
 
         return RawBattery(
             capacityMah = capBlock?.capacity ?: estCap,
@@ -152,6 +168,8 @@ object BatteryParser {
         source: String,
         uidCount: Int,
         capBlock: Block?,
+        cpuUids: Int,
+        cpuMatched: Int,
     ): String {
         fun clip(l: String) = if (l.length > 150) l.take(150) + "…" else l
         val sb = StringBuilder()
@@ -161,7 +179,9 @@ object BatteryParser {
             .append(" source=").append(source)
             .append(" capacity=").append(capBlock?.capacity)
             .append(" computed=").append(capBlock?.computed)
-            .append(" actual=").append(capBlock?.actualLow).append('\n')
+            .append(" actual=").append(capBlock?.actualLow)
+            .append(" cpuUids=").append(cpuUids)
+            .append(" cpuMatched=").append(cpuMatched).append('\n')
         val start = chosenHeader ?: headers.firstOrNull()
         if (start != null) {
             sb.append("--- first lines of the power block ---\n")
@@ -175,6 +195,50 @@ object BatteryParser {
                 .take(10).forEach { sb.append(clip(it)).append('\n') }
         }
         return sb.toString().trimEnd()
+    }
+
+    /**
+     * Walks the per-UID detail section and returns total cpu ms (user + system) keyed like the
+     * repository merges uids (numeric uid string, or the raw token when it cannot be converted).
+     * "Total cpu time: u=.. s=.." wins. If a uid has none, its "Proc ...: CPU: .. usr + .. krn" lines are summed.
+     */
+    fun parseCpuTimes(lines: List<String>): Map<String, Long> {
+        val total = HashMap<String, Long>()
+        val procSum = HashMap<String, Long>()
+        var key: String? = null
+        var headerIndent = 0
+
+        for (line in lines) {
+            if (line.isBlank()) continue
+            val indent = indentOf(line)
+            val h = uidHeaderRe.find(line)
+            if (h != null) {
+                val token = h.groupValues[1]
+                key = parseUidToken(token)?.toString() ?: token
+                headerIndent = indent
+                continue
+            }
+            val k = key ?: continue
+            if (indent <= headerIndent) { key = null; continue }
+
+            totalCpuRe.find(line)?.let { m ->
+                val ms = parseDurationMs(m.groupValues[1]) + parseDurationMs(m.groupValues[2])
+                // keep the largest if a uid shows up in more than one section
+                if (ms > (total[k] ?: 0L)) total[k] = ms
+                return@let
+            }
+            procCpuRe.find(line)?.let { m ->
+                val ms = parseDurationMs(m.groupValues[1]) + parseDurationMs(m.groupValues[2])
+                procSum[k] = (procSum[k] ?: 0L) + ms
+            }
+        }
+
+        val out = HashMap<String, Long>()
+        for (k in total.keys + procSum.keys) {
+            val t = total[k] ?: 0L
+            out[k] = if (t > 0L) t else (procSum[k] ?: 0L)
+        }
+        return out
     }
 
     /**
