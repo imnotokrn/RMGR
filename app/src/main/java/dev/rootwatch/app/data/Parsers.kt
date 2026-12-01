@@ -50,7 +50,7 @@ object BatteryParser {
         for (line in lines) {
             if (line.isBlank()) continue
             val indent = indentOf(line)
-            if (inPower && indent <= headerIndent) inPower = false
+            if (inPower && indent < headerIndent) inPower = false
             if (!inPower && line.contains("Estimated power use (mAh)", ignoreCase = true)) {
                 inPower = true
                 headerIndent = indent
