@@ -52,7 +52,7 @@ object Repository {
         val target = raw.actualLowMah ?: raw.dischargeMah
         val unattributed = if (target != null) (target - rawSum).coerceAtLeast(0.0) else 0.0
         fun weightOf(g: Acc): Double =
-            (g.cpu.toDouble() * CPU_WEIGHT) + (g.fg.toDouble() * FG_WEIGHT) + (g.rawMah * RAW_WEIGHT)
+            (g.cpu.toDouble() * CPU_WEIGHT) + (g.fg.toDouble() * FG_WEIGHT) + (g.raw * RAW_WEIGHT)
         val weights = accs.map { weightOf(it) }
         val weightSum = weights.sum()
 
