@@ -1,0 +1,118 @@
+package dev.rootwatch.app.data
+
+import java.util.Locale
+
+class RootDeniedException :
+    Exception("Root access was denied or is unavailable. Grant superuser to RootWatch in your root manager, then tap Refresh.")
+
+object Repository {
+
+    private const val MIN_PERCENT = 0.05
+
+    suspend fun ensureRoot() {
+        if (!RootShell.hasRoot()) throw RootDeniedException()
+    }
+
+    // ───────── battery ─────────
+
+    suspend fun loadBattery(resolver: AppResolver): BatteryReport {
+        val res = RootShell.run("dumpsys batterystats --charged")
+        if (res.out.isEmpty()) {
+            throw IllegalStateException("dumpsys batterystats returned no output (${res.errorText()})")
+        }
+        val raw = BatteryParser.parse(res.out)
+        val cap = raw.capacityMah?.takeIf { it > 0 }
+
+        val all = raw.uidPower
+            .groupBy { it.uid?.toString() ?: it.token }
+            .map { (_, list) ->
+                val first = list.first()
+                val mah = list.sumOf { it.mah }
+                val app = first.uid?.let { resolver.forUid(it) } ?: resolver.unnamed("UID ${first.token}")
+                val pct = if (cap != null) mah / cap * 100.0 else 0.0
+                BatteryItem(app, first.uid, first.token, mah, pct)
+            }
+
+        val shown = if (cap == null) emptyList()
+        else all.filter { it.percent >= MIN_PERCENT }.sortedByDescending { it.percent }
+
+        return BatteryReport(
+            capacityMah = cap,
+            computedMah = raw.computedMah,
+            actualLowMah = raw.actualLowMah,
+            actualHighMah = raw.actualHighMah,
+            dischargeMah = raw.dischargeMah,
+            screenOnMah = raw.screenOnMah,
+            screenOffMah = raw.screenOffMah,
+            items = shown,
+            hiddenCount = all.size - shown.size,
+        )
+    }
+
+    suspend fun resetBattery(): ShellOutput = RootShell.run("dumpsys batterystats --reset")
+
+    // ───────── network ─────────
+
+    suspend fun loadNetwork(resolver: AppResolver): List<Connection> {
+        val res = RootShell.run("ss -tunap")
+        if (res.out.isEmpty()) {
+            throw IllegalStateException("ss returned no output (${res.errorText()})")
+        }
+        val raw = NetworkParser.parse(res.out)
+
+        // ss -p gives pid but not always uid, so map each pid to its owner uid in one root call
+        val pidToUid = HashMap<Int, Int>()
+        val pids = raw.filter { it.uid == null }.mapNotNull { it.pid }.distinct()
+        if (pids.isNotEmpty()) {
+            val cmd = "for p in ${pids.joinToString(" ")}; do echo \"\$p \$(stat -c %u /proc/\$p 2>/dev/null)\"; done"
+            RootShell.run(cmd).out.forEach { line ->
+                val parts = line.trim().split(' ')
+                if (parts.size == 2) {
+                    val pid = parts[0].toIntOrNull()
+                    val uid = parts[1].toIntOrNull()
+                    if (pid != null && uid != null) pidToUid[pid] = uid
+                }
+            }
+        }
+
+        return raw.map { r ->
+            val uid = r.uid ?: r.pid?.let { pidToUid[it] }
+            val procName = r.process
+            val app = when {
+                uid != null -> resolver.forUid(uid)
+                procName != null -> resolver.forProcessName(procName)
+                else -> resolver.unnamed("Unknown process")
+            }
+            Connection(r.proto.uppercase(), r.state, r.local, r.remote, app, procName, r.pid)
+        }.sortedWith(compareBy({ it.app.label.lowercase(Locale.ROOT) }, { it.remote }))
+    }
+
+    // ───────── audit ─────────
+
+    suspend fun loadAudit(resolver: AppResolver): AuditReport {
+        val acc = RootShell.run("settings get secure enabled_accessibility_services")
+        val nl = RootShell.run("settings get secure enabled_notification_listeners")
+        val dp = RootShell.run("dumpsys device_policy")
+        if (!acc.ok && acc.out.isEmpty()) throw IllegalStateException("accessibility query failed: ${acc.errorText()}")
+        if (!nl.ok && nl.out.isEmpty()) throw IllegalStateException("notification listener query failed: ${nl.errorText()}")
+        if (!dp.ok && dp.out.isEmpty()) throw IllegalStateException("device_policy query failed: ${dp.errorText()}")
+
+        fun entries(hits: List<AuditHit>): List<AuditEntry> =
+            hits.distinctBy { it.pkg to it.component }
+                .map { AuditEntry(resolver.forPackage(it.pkg), it.pkg, it.component, it.role) }
+                .sortedBy { it.app.label.lowercase(Locale.ROOT) }
+
+        // one card row per admin package, with all of its roles joined
+        val admins = AuditParser.parseDevicePolicy(dp.out)
+            .groupBy { it.pkg }
+            .map { (pkg, list) ->
+                AuditHit(pkg, list.first().component, list.mapNotNull { it.role }.distinct().joinToString(", "))
+            }
+
+        return AuditReport(
+            accessibility = entries(AuditParser.parseSettingsList(acc.out)),
+            listeners = entries(AuditParser.parseSettingsList(nl.out)),
+            admins = entries(admins),
+        )
+    }
+}
