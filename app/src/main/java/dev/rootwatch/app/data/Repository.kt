@@ -70,6 +70,9 @@ object Repository {
             screenOffMah = raw.screenOffMah,
             items = shown,
             hiddenCount = all.size - shown.size,
+            diagnostics = raw.diagnostics +
+                "\n--- repository ---\ncap=$cap target=$target rawSum=${"%.2f".format(rawSum)} " +
+                "unattributed=${"%.2f".format(unattributed)} uids=${accs.size} shown=${shown.size}",
         )
     }
 

@@ -24,19 +24,23 @@ data class RawBattery(
     val screenOnMah: Double?,
     val screenOffMah: Double?,
     val uidPower: List<UidPower>,
+    val diagnostics: String,
 )
 
 object BatteryParser {
     private val I = RegexOption.IGNORE_CASE
-    private val capRe = Regex(
-        """Capacity:\s*([\d.,]+)\s*,\s*Computed drain:\s*([\d.,]+)\s*,\s*actual drain:\s*([\d.,]+)(?:\s*-\s*([\d.,]+))?""", I,
-    )
-    private val estCapRe = Regex("""Estimated battery capacity:\s*([\d.,]+)""", I)
-    private val dischargeRe = Regex("""^\s*Discharge:\s*([\d.,]+)""", I)
-    private val screenOnRe = Regex("""Screen on discharge:\s*([\d.,]+)""", I)
-    private val screenOffRe = Regex("""Screen off discharge:\s*([\d.,]+)""", I)
-    private val screenPowerRe = Regex("""^\s*screen:\s*([\d.,]+)""", I)
-    private val uidRe = Regex("""^\s*uid\s+(\S+?):\s*([\d.,]+)""", I)
+    private const val NUM = """[\d.,]+(?:[eE][+-]?\d+)?"""
+
+    private val capacityRe = Regex("""(?<!battery\s)Capacity:\s*($NUM)""", I)
+    private val computedRe = Regex("""Computed drain:\s*($NUM)""", I)
+    private val actualRe = Regex("""actual drain:\s*($NUM)(?:\s*-\s*($NUM))?""", I)
+    private val estCapRe = Regex("""Estimated battery capacity:\s*($NUM)""", I)
+    private val dischargeRe = Regex("""^\s*Discharge:\s*($NUM)""", I)
+    private val screenOnRe = Regex("""Screen on discharge:\s*($NUM)""", I)
+    private val screenOffRe = Regex("""Screen off discharge:\s*($NUM)""", I)
+    private val screenPowerRe = Regex("""^\s*screen:\s*($NUM)""", I)
+    private val uidRe = Regex("""^\s*uid\s+(\S+?):\s*($NUM)""", I)
+    private val bareUidRe = Regex("""^\s*(u\d+[ais]\d+):\s*($NUM)""", I)
     private val tokenRe = Regex("""u(\d+)([ais])(\d+)""")
 
     // markers on a UID line, e.g. "fg: 1.2 ( 1h 2m 3s )  bg: 0.3 ( 40s )  fgs: 0 ( 5s )"
@@ -44,66 +48,133 @@ object BatteryParser {
     private val parenRe = Regex("""\(([^)]*)\)""")
     private val durationRe = Regex("""(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)(?![A-Za-z])""")
 
-    fun parse(lines: List<String>): RawBattery {
-        var blockCap: Double? = null
-        var estCap: Double? = null
+    private class Block(val headerIndent: Int, val headerIdx: Int) {
+        var capacity: Double? = null
         var computed: Double? = null
         var actualLow: Double? = null
         var actualHigh: Double? = null
+        var screenPower: Double? = null
+        val uids = ArrayList<UidPower>()
+    }
+
+    private fun matchUid(line: String): UidPower? {
+        val m = uidRe.find(line) ?: bareUidRe.find(line) ?: return null
+        val mah = m.groupValues[2].num() ?: return null
+        val token = m.groupValues[1]
+        val (fg, bg) = parseActiveTimes(line)
+        return UidPower(token, parseUidToken(token), mah, fg, bg)
+    }
+
+    fun parse(lines: List<String>): RawBattery {
+        var estCap: Double? = null
         var discharge: Double? = null
         var screenOn: Double? = null
         var screenOff: Double? = null
-        var screenPower: Double? = null
-        val uids = ArrayList<UidPower>()
 
-        var inPower = false
-        var headerIndent = 0
-        var blocks = 0
+        val blocks = ArrayList<Block>()
+        var cur: Block? = null
 
-        for (line in lines) {
+        for ((idx, line) in lines.withIndex()) {
             if (line.isBlank()) continue
             val indent = indentOf(line)
-            if (inPower && indent <= headerIndent) inPower = false
-            if (!inPower && line.contains("Estimated power use (mAh)", ignoreCase = true)) {
-                inPower = true
-                headerIndent = indent
-                blocks++
+            val isHeader = line.contains("Estimated power use (mAh)", ignoreCase = true)
+
+            // a block ends at a shallower line, or at a same-level "Section:" header.
+            // UID lines at the same indent as the header still belong to it.
+            val open = cur
+            if (open != null) {
+                val sectionEnd = indent < open.headerIndent ||
+                    (indent <= open.headerIndent && line.trim().endsWith(":"))
+                if (sectionEnd || isHeader) cur = null
+            }
+            if (isHeader) {
+                val b = Block(indent, idx)
+                blocks += b
+                cur = b
                 continue
             }
 
-            // Capacity / Computed drain / actual drain only count inside the first power block
-            if (inPower && blocks == 1 && blockCap == null) {
-                capRe.find(line)?.let { m ->
-                    blockCap = m.groupValues[1].num()
-                    computed = m.groupValues[2].num()
-                    actualLow = m.groupValues[3].num()
-                    actualHigh = m.groupValues[4].takeIf { it.isNotEmpty() }?.num()
-                }
-            }
-
-            // separate fallback so an early "Estimated battery capacity" line cannot block the block match
             if (estCap == null) estCapRe.find(line)?.let { estCap = it.groupValues[1].num() }
             if (discharge == null) dischargeRe.find(line)?.let { discharge = it.groupValues[1].num() }
             if (screenOn == null) screenOnRe.find(line)?.let { screenOn = it.groupValues[1].num() }
             if (screenOff == null) screenOffRe.find(line)?.let { screenOff = it.groupValues[1].num() }
 
-            if (inPower && blocks == 1) {
-                if (screenPower == null) screenPowerRe.find(line)?.let { screenPower = it.groupValues[1].num() }
-                uidRe.find(line)?.let { m ->
-                    val mah = m.groupValues[2].num()
-                    if (mah != null) {
-                        val token = m.groupValues[1]
-                        val (fg, bg) = parseActiveTimes(line)
-                        uids += UidPower(token, parseUidToken(token), mah, fg, bg)
-                    }
-                }
+            val b = cur ?: continue
+            if (b.capacity == null) capacityRe.find(line)?.let { b.capacity = it.groupValues[1].num() }
+            if (b.computed == null) computedRe.find(line)?.let { b.computed = it.groupValues[1].num() }
+            if (b.actualLow == null) actualRe.find(line)?.let { m ->
+                b.actualLow = m.groupValues[1].num()
+                b.actualHigh = m.groupValues[2].takeIf { it.isNotEmpty() }?.num()
             }
+            if (b.screenPower == null) screenPowerRe.find(line)?.let { b.screenPower = it.groupValues[1].num() }
+            matchUid(line)?.let { b.uids += it }
         }
 
-        // some builds only report the screen figure inside the power block
-        if (screenOn == null) screenOn = screenPower
+        // prefer a block that has both the Capacity line and UID lines, else whichever has the most UIDs
+        val chosen = blocks.filter { it.capacity != null && it.uids.isNotEmpty() }.maxByOrNull { it.uids.size }
+            ?: blocks.maxByOrNull { it.uids.size }
+        val capBlock = chosen?.takeIf { it.capacity != null } ?: blocks.firstOrNull { it.capacity != null }
 
-        return RawBattery(blockCap ?: estCap, computed, actualLow, actualHigh, discharge, screenOn, screenOff, uids)
+        var source = "block"
+        var uids: List<UidPower> = chosen?.uids.orEmpty()
+        if (uids.isEmpty()) {
+            // last resort: any "UID x: <number>" line anywhere, keeping the largest value per token
+            val best = LinkedHashMap<String, UidPower>()
+            for (line in lines) {
+                val u = matchUid(line) ?: continue
+                val prev = best[u.token]
+                if (prev == null || u.mah > prev.mah) best[u.token] = u
+            }
+            uids = best.values.toList()
+            source = if (uids.isEmpty()) "none" else "global-fallback"
+        }
+
+        val screenPower = chosen?.screenPower ?: blocks.firstNotNullOfOrNull { it.screenPower }
+        val diag = buildDiagnostics(lines, blocks.map { it.headerIdx }, chosen?.headerIdx, source, uids.size, capBlock)
+
+        return RawBattery(
+            capacityMah = capBlock?.capacity ?: estCap,
+            computedMah = capBlock?.computed,
+            actualLowMah = capBlock?.actualLow,
+            actualHighMah = capBlock?.actualHigh,
+            dischargeMah = discharge,
+            screenOnMah = screenOn ?: screenPower,
+            screenOffMah = screenOff,
+            uidPower = uids,
+            diagnostics = diag,
+        )
+    }
+
+    private fun buildDiagnostics(
+        lines: List<String>,
+        headers: List<Int>,
+        chosenHeader: Int?,
+        source: String,
+        uidCount: Int,
+        capBlock: Block?,
+    ): String {
+        fun clip(l: String) = if (l.length > 150) l.take(150) + "…" else l
+        val sb = StringBuilder()
+        sb.append("lines=").append(lines.size)
+            .append(" powerBlocks=").append(headers.size)
+            .append(" uidLines=").append(uidCount)
+            .append(" source=").append(source)
+            .append(" capacity=").append(capBlock?.capacity)
+            .append(" computed=").append(capBlock?.computed)
+            .append(" actual=").append(capBlock?.actualLow).append('\n')
+        val start = chosenHeader ?: headers.firstOrNull()
+        if (start != null) {
+            sb.append("--- first lines of the power block ---\n")
+            for (i in start until minOf(lines.size, start + 25)) sb.append(clip(lines[i])).append('\n')
+        } else {
+            sb.append("--- no 'Estimated power use (mAh)' header found ---\n")
+        }
+        if (uidCount == 0) {
+            sb.append("--- lines starting with uid ---\n")
+            lines.filter { it.trimStart().startsWith("uid", ignoreCase = true) }
+                .take(10).forEach { sb.append(clip(it)).append('\n') }
+        }
+        return sb.toString().trimEnd()
     }
 
     /**

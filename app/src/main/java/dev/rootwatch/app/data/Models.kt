@@ -41,6 +41,7 @@ data class BatteryReport(
     val screenOffMah: Double?,
     val items: List<BatteryItem>,
     val hiddenCount: Int,
+    val diagnostics: String,
 )
 
 data class Connection(
