@@ -16,7 +16,7 @@ object Repository {
     // ───────── battery ─────────
 
     suspend fun loadBattery(resolver: AppResolver): BatteryReport {
-        val res = RootShell.run("dumpsys batterystats --unplugged")
+        val res = RootShell.run("dumpsys batterystats")
         if (res.out.isEmpty()) {
             throw IllegalStateException("dumpsys batterystats returned no output (${res.errorText()})")
         }
