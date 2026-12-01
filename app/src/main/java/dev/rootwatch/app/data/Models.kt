@@ -19,8 +19,14 @@ data class BatteryItem(
     val app: AppInfo,
     val uid: Int?,
     val token: String,
+    /** estimated real mAh: raw plus this app's share of the unattributed drain */
     val mah: Double,
+    /** mAh exactly as batterystats reported it */
+    val rawMah: Double,
+    /** estimated real percent of battery capacity */
     val percent: Double,
+    val fgMs: Long,
+    val bgMs: Long,
 ) {
     val key: String get() = uid?.toString() ?: token
 }

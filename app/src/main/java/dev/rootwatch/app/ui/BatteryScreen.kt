@@ -55,7 +55,7 @@ fun BatteryScreen(
             }
             item {
                 Text(
-                    "Apps by real share of battery capacity",
+                    "Apps by estimated real share of battery capacity",
                     style = MaterialTheme.typography.titleSmall,
                 )
             }
@@ -148,11 +148,23 @@ private fun BatteryRow(item: BatteryItem, maxPct: Double) {
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        String.format(Locale.US, "%.1f mAh", item.mah),
+                        String.format(Locale.US, "~%.1f mAh (raw %.1f)", item.mah, item.rawMah),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+            val times = listOfNotNull(
+                item.fgMs.takeIf { it >= 1000 }?.let { "FG: ${fmtDuration(it)}" },
+                item.bgMs.takeIf { it >= 1000 }?.let { "BG: ${fmtDuration(it)}" },
+            ).joinToString("   ")
+            if (times.isNotEmpty()) {
+                Text(
+                    times,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
             }
             LinearProgressIndicator(
                 progress = { (item.percent / maxPct).toFloat().coerceIn(0f, 1f) },
@@ -177,4 +189,16 @@ private fun fmtRange(lo: Double?, hi: Double?, cap: Double?): String = when {
         Locale.US, "%.0f-%.0f mAh (%.1f-%.1f%%)", lo, hi, lo / cap * 100, hi / cap * 100,
     )
     else -> String.format(Locale.US, "%.0f-%.0f mAh", lo, hi)
+}
+
+private fun fmtDuration(ms: Long): String {
+    val total = ms / 1000
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val sec = total % 60
+    return when {
+        h > 0 -> "${h}h ${m}m"
+        m > 0 -> "${m}m ${sec}s"
+        else -> "${sec}s"
+    }
 }

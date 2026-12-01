@@ -8,6 +8,9 @@ class RootDeniedException :
 object Repository {
 
     private const val MIN_PERCENT = 0.05
+    private const val FG_WEIGHT = 4.0
+    private const val BG_WEIGHT = 0.25
+    private const val RAW_WEIGHT = 1000.0
 
     suspend fun ensureRoot() {
         if (!RootShell.hasRoot()) throw RootDeniedException()
@@ -16,22 +19,43 @@ object Repository {
     // ───────── battery ─────────
 
     suspend fun loadBattery(resolver: AppResolver): BatteryReport {
-        val res = RootShell.run("dumpsys batterystats")
+        val res = RootShell.run("dumpsys batterystats --charged")
         if (res.out.isEmpty()) {
             throw IllegalStateException("dumpsys batterystats returned no output (${res.errorText()})")
         }
         val raw = BatteryParser.parse(res.out)
         val cap = raw.capacityMah?.takeIf { it > 0 }
 
-        val all = raw.uidPower
-            .groupBy { it.uid?.toString() ?: it.token }
-            .map { (_, list) ->
-                val first = list.first()
-                val mah = list.sumOf { it.mah }
-                val app = first.uid?.let { resolver.forUid(it) } ?: resolver.unnamed("UID ${first.token}")
-                val pct = if (cap != null) mah / cap * 100.0 else 0.0
-                BatteryItem(app, first.uid, first.token, mah, pct)
-            }
+        // merge duplicate uid lines
+        class Acc(val first: UidPower) {
+            var raw = 0.0
+            var fg = 0L
+            var bg = 0L
+        }
+        val merged = LinkedHashMap<String, Acc>()
+        for (u in raw.uidPower) {
+            val acc = merged.getOrPut(u.uid?.toString() ?: u.token) { Acc(u) }
+            acc.raw += u.mah
+            acc.fg += u.fgMs
+            acc.bg += u.bgMs
+        }
+        val accs = merged.values.toList()
+
+        // LineageOS power_profile leaves cpu/gpu uncalibrated, so real drain is far above the per-app sum.
+        // Spread the gap over every uid by active runtime weight.
+        val rawSum = accs.sumOf { it.raw }
+        val target = raw.actualLowMah ?: raw.dischargeMah
+        val unattributed = if (target != null) (target - rawSum).coerceAtLeast(0.0) else 0.0
+        val weights = accs.map { it.fg * FG_WEIGHT + it.bg * BG_WEIGHT + it.raw * RAW_WEIGHT }
+        val weightSum = weights.sum()
+
+        val all = accs.mapIndexed { i, acc ->
+            val share = if (weightSum > 0.0) unattributed * weights[i] / weightSum else 0.0
+            val est = acc.raw + share
+            val app = acc.first.uid?.let { resolver.forUid(it) } ?: resolver.unnamed("UID ${acc.first.token}")
+            val pct = if (cap != null) est / cap * 100.0 else 0.0
+            BatteryItem(app, acc.first.uid, acc.first.token, est, acc.raw, pct, acc.fg, acc.bg)
+        }
 
         val shown = if (cap == null) emptyList()
         else all.filter { it.percent >= MIN_PERCENT }.sortedByDescending { it.percent }

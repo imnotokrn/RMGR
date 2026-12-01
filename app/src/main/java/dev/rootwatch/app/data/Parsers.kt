@@ -6,7 +6,14 @@ private fun indentOf(line: String): Int = line.length - line.trimStart().length
 
 // ───────────────────────── battery ─────────────────────────
 
-data class UidPower(val token: String, val uid: Int?, val mah: Double)
+/** fgMs is foreground time, bgMs is background plus foreground-service time, all from the UID line. */
+data class UidPower(
+    val token: String,
+    val uid: Int?,
+    val mah: Double,
+    val fgMs: Long = 0L,
+    val bgMs: Long = 0L,
+)
 
 data class RawBattery(
     val capacityMah: Double?,
@@ -32,8 +39,14 @@ object BatteryParser {
     private val uidRe = Regex("""^\s*uid\s+(\S+?):\s*([\d.,]+)""", I)
     private val tokenRe = Regex("""u(\d+)([ais])(\d+)""")
 
+    // markers on a UID line, e.g. "fg: 1.2 ( 1h 2m 3s )  bg: 0.3 ( 40s )  fgs: 0 ( 5s )"
+    private val stateRe = Regex("""\b(fgs|fg|bg|cached)\s*:""", I)
+    private val parenRe = Regex("""\(([^)]*)\)""")
+    private val durationRe = Regex("""(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)(?![A-Za-z])""")
+
     fun parse(lines: List<String>): RawBattery {
-        var cap: Double? = null
+        var blockCap: Double? = null
+        var estCap: Double? = null
         var computed: Double? = null
         var actualLow: Double? = null
         var actualHigh: Double? = null
@@ -50,7 +63,7 @@ object BatteryParser {
         for (line in lines) {
             if (line.isBlank()) continue
             val indent = indentOf(line)
-            if (inPower && indent < headerIndent) inPower = false
+            if (inPower && indent <= headerIndent) inPower = false
             if (!inPower && line.contains("Estimated power use (mAh)", ignoreCase = true)) {
                 inPower = true
                 headerIndent = indent
@@ -58,15 +71,18 @@ object BatteryParser {
                 continue
             }
 
-            if (cap == null) {
+            // Capacity / Computed drain / actual drain only count inside the first power block
+            if (inPower && blocks == 1 && blockCap == null) {
                 capRe.find(line)?.let { m ->
-                    cap = m.groupValues[1].num()
+                    blockCap = m.groupValues[1].num()
                     computed = m.groupValues[2].num()
                     actualLow = m.groupValues[3].num()
                     actualHigh = m.groupValues[4].takeIf { it.isNotEmpty() }?.num()
                 }
             }
-            if (cap == null) estCapRe.find(line)?.let { cap = it.groupValues[1].num() }
+
+            // separate fallback so an early "Estimated battery capacity" line cannot block the block match
+            if (estCap == null) estCapRe.find(line)?.let { estCap = it.groupValues[1].num() }
             if (discharge == null) dischargeRe.find(line)?.let { discharge = it.groupValues[1].num() }
             if (screenOn == null) screenOnRe.find(line)?.let { screenOn = it.groupValues[1].num() }
             if (screenOff == null) screenOffRe.find(line)?.let { screenOff = it.groupValues[1].num() }
@@ -77,7 +93,8 @@ object BatteryParser {
                     val mah = m.groupValues[2].num()
                     if (mah != null) {
                         val token = m.groupValues[1]
-                        uids += UidPower(token, parseUidToken(token), mah)
+                        val (fg, bg) = parseActiveTimes(line)
+                        uids += UidPower(token, parseUidToken(token), mah, fg, bg)
                     }
                 }
             }
@@ -86,7 +103,44 @@ object BatteryParser {
         // some builds only report the screen figure inside the power block
         if (screenOn == null) screenOn = screenPower
 
-        return RawBattery(cap, computed, actualLow, actualHigh, discharge, screenOn, screenOff, uids)
+        return RawBattery(blockCap ?: estCap, computed, actualLow, actualHigh, discharge, screenOn, screenOff, uids)
+    }
+
+    /**
+     * Returns (fgMs, bgMs) for a UID line. fg: uses the duration inside its parentheses,
+     * bg: and fgs: durations are summed into the background figure.
+     */
+    fun parseActiveTimes(line: String): Pair<Long, Long> {
+        val markers = stateRe.findAll(line).toList()
+        var fg = 0L
+        var bg = 0L
+        for ((i, m) in markers.withIndex()) {
+            val end = if (i + 1 < markers.size) markers[i + 1].range.first else line.length
+            val segment = line.substring(m.range.last + 1, end)
+            val inside = parenRe.find(segment)?.groupValues?.get(1) ?: continue
+            val ms = parseDurationMs(inside)
+            when (m.groupValues[1].lowercase()) {
+                "fg" -> fg += ms
+                "bg", "fgs" -> bg += ms
+            }
+        }
+        return fg to bg
+    }
+
+    /** "1h 2m 3s 400ms" -> milliseconds */
+    fun parseDurationMs(text: String): Long {
+        var total = 0.0
+        for (m in durationRe.findAll(text)) {
+            val v = m.groupValues[1].toDoubleOrNull() ?: continue
+            total += v * when (m.groupValues[2]) {
+                "d" -> 86_400_000.0
+                "h" -> 3_600_000.0
+                "m" -> 60_000.0
+                "s" -> 1_000.0
+                else -> 1.0
+            }
+        }
+        return total.toLong()
     }
 
     /** "u0a123" -> 10123, "u10a5" -> 1010005, "1000" -> 1000 */
